@@ -25,6 +25,12 @@ def index():return send_from_directory(Path(__file__).resolve().parent, 'index.h
 def api():
  d=request.json; a=d['action']
  with lock:
+  if a=='duel_create':
+   name=str(d.get('name','')).strip()
+   if not name:return jsonify(error='이름을 입력하세요.')
+   code=secrets.token_hex(3).upper(); t=secrets.token_hex(16)
+   rooms[code]=dict(names=[name],games=[],admin=secrets.token_hex(16),tokens={name:t},started=False,turn=10,limit=3,final=None,final_wins={name:0},champion=None,final_round=0,duel=True,target=2 if d.get('series')=='3' else 1)
+   return jsonify(code=code,token=t)
   if a=='create':
    names=[x.strip() for x in d['names'].splitlines() if x.strip()]; k=int(d['count']);n=len(names)
    if len(set(names))!=n or k%2 or n<=k:return jsonify(error='중복 없는 학생 명단과 인원보다 작은 짝수 경기 수가 필요합니다.')
@@ -36,6 +42,11 @@ def api():
   token=d.get('token'); admin=token==r['admin']; p=next((p for p,t in r['tokens'].items() if t==token),None)
   if a=='join':
    name=d.get('name');
+   if r.get('duel') and len(r['names'])==1:
+    if not name or name in r['names']:return jsonify(error='다른 이름을 입력하세요.')
+    r['names'].append(name);t=secrets.token_hex(16);r['tokens'][name]=t;r['final_wins'][name]=0
+    x,y=r['names'];r['final']=game(x,y);r['final']['status']='play';r['final_round']=1;r['started']=True
+    return jsonify(token=t)
    if name not in r['names'] or name in r['tokens']:return jsonify(error='이름이 없거나 이미 접속했습니다.')
    t=secrets.token_hex(16);r['tokens'][name]=t;return jsonify(token=t)
   if not admin and not p:return jsonify(error='접속 권한이 없습니다.')
@@ -47,10 +58,10 @@ def api():
    x,y=d.get('players',[None,None]);
    if x in r['names'] and y in r['names'] and x!=y:
     r['final']=game(x,y);r['final']['status']='play';r['final_wins']={x:0,y:0};r['final_round']=1
-  if a=='next_final' and admin and r['final'] and r['final']['status']=='done' and not r['champion']:
+  if a=='next_final' and (admin or (r.get('duel') and p==r['names'][0])) and r['final'] and r['final']['status']=='done' and not r['champion']:
    x,y=r['final']['players'];r['final']=game(y,x);r['final']['status']='play';r['final_round']+=1
   g=r['final'] if d.get('final') else next((g for g in r['games'] if g['status']=='play' and p in g['players']),None)
-  if a=='move' and g and g['status']=='play' and ((admin and d.get('final')) or (p==g['players'][g['turn']] and not d.get('final'))):
+  if a=='move' and g and g['status']=='play' and ((d.get('final') and (admin or (r.get('duel') and p==g['players'][g['turn']]))) or (p==g['players'][g['turn']] and not d.get('final'))):
    i=int(d['i']);b=g['board'];c=g['turn']+1
    if 0<=i<225 and not b[i]:
     b[i]=c; x,y=i%15,i//15; win=False; threes=0
@@ -69,8 +80,8 @@ def api():
      winner=g['players'][g['turn']];finish(r,g,winner)
      if d.get('final'):
       r['final_wins'][winner]+=1
-      if r['final_wins'][winner]>=2:r['champion']=winner
+      if r['final_wins'][winner]>=r.get('target',2):r['champion']=winner
     elif all(b):finish(r,g,None)
     else:g['turn']=1-g['turn'];g['deadline']=time.time()+r['turn']
-  s=scores(r); done=sum(g['status']=='done' for g in r['games']);return jsonify(admin=admin,name=p,started=r['started'],joined=len(r['tokens']),total=len(r['names']),done=done,totalgames=len(r['games']),scores=s if admin else {p:s[p]},game=g,final=r['final'],final_wins=r['final_wins'],champion=r['champion'],final_round=r['final_round'],now=time.time())
+  s=scores(r); done=sum(g['status']=='done' for g in r['games']);return jsonify(duel=r.get('duel',False),target=r.get('target',2),host=bool(r.get('duel') and p==r['names'][0]),admin=admin,name=p,started=r['started'],joined=len(r['tokens']),total=len(r['names']),done=done,totalgames=len(r['games']),scores=s if admin else {p:s[p]},game=g,final=r['final'],final_wins=r['final_wins'],champion=r['champion'],final_round=r['final_round'],now=time.time())
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.environ.get("PORT",8000)),threaded=True)
