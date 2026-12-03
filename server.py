@@ -1,7 +1,7 @@
 from flask import Flask,request,jsonify,send_from_directory
 import random,time,threading,secrets,os
 from pathlib import Path
-app=Flask(__name__); rooms={}; free=False; lock=threading.RLock()
+app=Flask(__name__); rooms={}; free=False; teacher_tokens={}; attempts={}; lock=threading.RLock()
 def online(r,p):return time.time()-r.get('seen',{}).get(p,0)<5
 def launch(r,g):
  g.update(status='play',end=time.time()+r['limit']*60,deadline=time.time()+r['turn'],pause=None)
@@ -45,7 +45,24 @@ def api():
  global free
  d=request.json; a=d['action']
  with lock:
-  if a=='config':return jsonify(free=free)
+  now=time.time()
+  teacher=teacher_tokens.get(d.get('teacher_token'),0)>now
+  if a=='config':return jsonify(free=free,teacher=teacher)
+  if a=='teacher_login':
+   pin=os.environ.get('TEACHER_PIN','')
+   if len(pin)!=4 or not pin.isascii() or not pin.isdigit():return jsonify(error='Render에 TEACHER_PIN을 설정하세요.')
+   key=request.remote_addr; recent=[t for t in attempts.get(key,[]) if now-t<300];attempts[key]=recent
+   if len(recent)>=5:return jsonify(error='5분 후 다시 시도하세요.')
+   if not secrets.compare_digest(str(d.get('pin','')),pin):
+    recent.append(now);return jsonify(error='비밀번호가 틀렸습니다.')
+   attempts.pop(key,None);t=secrets.token_hex(32);teacher_tokens[t]=now+43200;return jsonify(teacher_token=t)
+  if a=='teacher_logout':
+   teacher_tokens.pop(d.get('teacher_token'),None);return jsonify(ok=True)
+  if a in ('create','global_free') and not teacher:return jsonify(error='교사 인증이 필요합니다.')
+  if a=='global_free':
+   if d.get('allow') and any(not q.get('duel') and q['started'] and not q['champion'] for q in rooms.values()):return jsonify(error='진행 중인 학급 대회가 있습니다.')
+   free=bool(d.get('allow'));return jsonify(free=free)
+
   if a=='duel_create':
    if not free:return jsonify(error='자유대결이 차단되어 있습니다.')
    name=str(d.get('name','')).strip()
@@ -54,6 +71,7 @@ def api():
    rooms[code]=dict(names=[name],games=[],admin=secrets.token_hex(16),tokens={name:t},started=False,turn=10,limit=3,final=None,final_wins={name:0},champion=None,final_round=0,duel=True,target=2 if d.get('series')=='3' else 1)
    rooms[code]['seen']={name:time.time()};return jsonify(code=code,token=t)
   if a=='create':
+   free=False
    names=[x.strip() for x in d['names'].splitlines() if x.strip()]; k=int(d['count']);n=len(names)
    if len(set(names))!=n or k<1 or n*k%2 or n<=k:return jsonify(error='중복 없는 학생 명단과 인원보다 작은 경기 수 (홀수 인원은 짝수 경기 수)가 필요합니다.')
    code=secrets.token_hex(3).upper(); admin=secrets.token_hex(16); order=names[:];random.shuffle(order)
@@ -63,7 +81,7 @@ def api():
    rooms[code]=dict(names=names,games=games,admin=admin,tokens={},started=False,turn=int(d['turn']),limit=int(d['limit']),final=None,final_wins={},champion=None,final_round=0);return jsonify(code=code,token=admin)
   r=rooms.get(d.get('code')); 
   if not r:return jsonify(error='대회 코드를 확인하세요.')
-  token=d.get('token'); admin=token==r['admin']; p=next((p for p,t in r['tokens'].items() if t==token),None)
+  token=d.get('token'); admin=token==r['admin'] and teacher; p=next((p for p,t in r['tokens'].items() if t==token),None)
   if r.get('duel') and not free:return jsonify(error='자유대결이 차단되어 있습니다.')
   if a=='join':
    name=d.get('name');
