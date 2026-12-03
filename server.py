@@ -4,16 +4,21 @@ from pathlib import Path
 app=Flask(__name__); rooms={}; free=False; teacher_tokens={}; attempts={}; lock=threading.RLock()
 def online(r,p):return time.time()-r.get('seen',{}).get(p,0)<5
 def launch(r,g):
- g.update(status='play',end=time.time()+r['limit']*60,deadline=time.time()+r['turn'],pause=None)
+ now=time.time();g.update(status='play',end=now+r['limit']*60,deadline=now+r['turn'],pause=None)
 def tick(r,g):
  if g['status']!='play':return
- now=time.time(); missing=[p for p in g['players'] if not online(r,p)]
+ now=time.time()
+ if not g.get('pause') and now>=min(g['end'],g['deadline']):
+  finish(r,g,g['players'][1-g['turn']] if g['deadline']<g['end'] else None);return
+ missing=[p for p in g['players'] if not online(r,p)]
  if missing and not g.get('pause_used'):
   if not g.get('pause'):g['pause']=now
   if now-g['pause']<30:return
  if g.get('pause'):
   delta=min(30,now-g['pause']);g['end']+=delta;g['deadline']+=delta;g['pause']=None;g['pause_used']=True
- if now>=min(g['end'],g['deadline']):finish(r,g,None if g['end']<=g['deadline'] else g['players'][1-g['turn']])
+ if now>=g['deadline'] and g['deadline']<g['end']:
+  finish(r,g,g['players'][1-g['turn']]);return
+ if now>=g['end']:finish(r,g,None)
 def advance(r):
  for g in r['games']:tick(r,g)
  busy={p for g in r['games'] if g['status']=='play' for p in g['players']}
@@ -113,7 +118,7 @@ def api():
   if a=='final' and admin and not r['final'] and all(g['status']=='done' for g in r['games']):
    x,y=d.get('players',[None,None]);
    if x in r['names'] and y in r['names'] and x!=y:
-    r['tie']=[];r['final']=game(x,y);launch(r,r['final']);r['final_wins']={x:0,y:0};r['final_round']=1
+    r['tie']=[];x,y=random.sample([x,y],2);r['final']=game(x,y);launch(r,r['final']);r['final_wins']={x:0,y:0};r['final_round']=1
   if a=='next_final' and (admin or (r.get('duel') and p==r['names'][0])) and r['final'] and r['final']['status']=='done' and not r['champion']:
    x,y=r['final']['players'];r['final']=game(y,x);launch(r,r['final']);r['final_round']+=1
   tie=next((g for g in r.get('tie',[]) if g['status']=='play'),None)
@@ -131,7 +136,7 @@ def api():
      win |= h-l+1==5
      if any(all(at(t)==c for t in range(s,s+3)) and at(s-1)==at(s+3)==0 for s in [-2,-1,0]):threes+=1
      elif any(at(s-1)==at(s+4)==0 and [at(t) for t in range(s,s+4)].count(c)==3 and [at(t) for t in range(s,s+4)].count(0)==1 for s in [-3,-2,-1,0]):threes+=1
-    if threes>=2 and not win:b[i]=0;return jsonify(error='쌍삼은 금지입니다.')
+    if c==1 and threes>=2 and not win:b[i]=0;return jsonify(error='흑돌은 쌍삼이 금지됩니다.')
     g['last']=i
     if win:
      winner=g['players'][g['turn']];finish(r,g,winner)
