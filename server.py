@@ -1,7 +1,7 @@
 from flask import Flask,request,jsonify,send_from_directory
 import random,time,threading,secrets,os
 from pathlib import Path
-app=Flask(__name__); rooms={}; free=False; teacher_tokens={}; attempts={}; lock=threading.RLock()
+app=Flask(__name__); rooms={}; teacher_tokens={}; attempts={}; lock=threading.RLock()
 def online(r,p):return time.time()-r.get('seen',{}).get(p,0)<5
 def launch(r,g):
  now=time.time();g.update(status='play',end=now+r['limit']*60,deadline=now+r['turn'],pause=None)
@@ -48,12 +48,11 @@ def scores(r):
 def index():return send_from_directory(Path(__file__).resolve().parent, 'index.html')
 @app.post('/api')
 def api():
- global free
  d=request.json; a=d['action']
  with lock:
   now=time.time()
   teacher=teacher_tokens.get(d.get('teacher_token'),0)>now
-  if a=='config':return jsonify(free=free,teacher=teacher)
+  if a=='config':return jsonify(teacher=teacher)
   if a=='teacher_login':
    pin=os.environ.get('TEACHER_PIN','')
    if len(pin)!=4 or not pin.isascii() or not pin.isdigit():return jsonify(error='Render에 TEACHER_PIN을 설정하세요.')
@@ -64,20 +63,15 @@ def api():
    attempts.pop(key,None);t=secrets.token_hex(32);teacher_tokens[t]=now+43200;return jsonify(teacher_token=t)
   if a=='teacher_logout':
    teacher_tokens.pop(d.get('teacher_token'),None);return jsonify(ok=True)
-  if a in ('create','global_free') and not teacher:return jsonify(error='교사 인증이 필요합니다.')
-  if a=='global_free':
-   if d.get('allow') and any(not q.get('duel') and q['started'] and not q['champion'] for q in rooms.values()):return jsonify(error='진행 중인 학급 대회가 있습니다.')
-   return jsonify(error='학급 개설 후 자유대결을 허용하세요.')
-
+  if a=='create' and not teacher:return jsonify(error='교사 인증이 필요합니다.')
   if a=='create':
-   free=False
    names=[x.strip() for x in d['names'].splitlines() if x.strip()]; k=int(d['count']);n=len(names)
    if len(set(names))!=n or k<1 or n*k%2 or n<=k:return jsonify(error='중복 없는 학생 명단과 인원보다 작은 경기 수 (홀수 인원은 짝수 경기 수)가 필요합니다.')
    code=secrets.token_hex(3).upper(); admin=secrets.token_hex(16); order=names[:];random.shuffle(order)
    games=[game(order[i],order[(i+j)%n]) for j in range(1,k//2+1) for i in range(n)];
    if k%2:games.extend(game(order[i],order[i+n//2]) for i in range(n//2))
    random.shuffle(games)
-   rooms[code]=dict(names=names,count=k,games=games,admin=admin,tokens={},started=False,turn=int(d['turn']),limit=int(d['limit']),final=None,final_wins={},champion=None,final_round=0);return jsonify(code=code,token=admin)
+   rooms[code]=dict(names=names,count=k,games=games,admin=admin,tokens={},started=False,free=False,turn=int(d['turn']),limit=int(d['limit']),final=None,final_wins={},champion=None,final_round=0);return jsonify(code=code,token=admin)
   r=rooms.get(d.get('code')); 
   if not r:return jsonify(error='대회 코드를 확인하세요.')
   token=d.get('token'); admin=token==r['admin'] and teacher; p=next((p for p,t in r['tokens'].items() if t==token),None)
@@ -113,8 +107,9 @@ def api():
    return jsonify(ok=True)
   if a=='free' and admin:
    if d.get('allow') and r['started'] and not r['champion']:return jsonify(error='진행 중인 학급 대회가 있습니다.')
-   r['free']=bool(d.get('allow'));free=r['free']
+   r['free']=bool(d.get('allow'))
    if not r['free']:invites.clear()
+   enabled=r["free"] and (not r["started"] or bool(r["champion"]))
   if a=='start' and admin:
    if r['started']:return jsonify(error='이미 시작했습니다.')
    active=[x for x in r['names'] if online(r,x)]
@@ -125,7 +120,7 @@ def api():
    r['games']=[game(active[i],active[(i+j)%n]) for j in range(1,k//2+1) for i in range(n)]
    if k%2:r['games'].extend(game(active[i],active[i+n//2]) for i in range(n//2))
    random.shuffle(r['games'])
-   r['started']=True;free=False;r['free']=False;invites.clear()
+   r['started']=True;r['free']=False;enabled=False;invites.clear()
    for pg in practice:
     if pg['status']=='play':finish(r,pg,None)
   if r['started']:advance(r)
@@ -144,7 +139,8 @@ def api():
    x,y=r['final']['players'];r['final']=game(y,x);launch(r,r['final']);r['final_round']+=1
   tie=next((g for g in r.get('tie',[]) if g['status']=='play'),None)
   g=r['final'] or tie or next((g for g in r['games'] if g['status']=='play' and p in g['players']),None)
-  pg=next((x for x in reversed(practice) if p in x['players'] and x['id']!=r.get('practice_hidden',{}).get(p)),None)
+  pg=next((x for x in reversed(practice) if p in x['players']),None)
+  if pg and pg['id']==r.get('practice_hidden',{}).get(p):pg=None
   if pg and (not r['started'] or r['champion']):g=pg
   if a=='move' and g and d.get('game_id')==g['id'] and g['status']=='play' and not g.get('pause') and p==g['players'][g['turn']]:
    i=int(d['i']);b=g['board'];c=g['turn']+1
