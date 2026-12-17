@@ -3,8 +3,13 @@ import random,time,threading,secrets,os
 from pathlib import Path
 app=Flask(__name__); rooms={}; teacher_tokens={}; attempts={}; lock=threading.RLock()
 def online(r,p):return time.time()-r.get('seen',{}).get(p,0)<5
+FINAL_SECONDS=180
+TIE_SECONDS=180
+FINAL_INTERVAL=5
 def launch(r,g):
- now=time.time();g.update(status='play',end=now+r['limit']*60,deadline=now+r['turn'],pause=None)
+ now=time.time()
+ duration=FINAL_SECONDS if g is r.get('final') else TIE_SECONDS if g.get('qualification') else r['limit']*60
+ g.update(status='play',end=now+duration,deadline=now+r['turn'],pause=None)
 def tick(r,g):
  if g['status']!='play':return
  now=time.time()
@@ -26,17 +31,24 @@ def advance(r):
   for g in r['games']:
    if g['status']=='wait' and not busy.intersection(g['players']) and all(online(r,p) for p in g['players']):
     launch(r,g);busy.update(g['players'])
- if r['final']:tick(r,r['final'])
- if r.get('tie'):
-  for g in r['tie']:tick(r,g)
-  if not any(g['status']=='play' for g in r['tie']):
-   g=next((g for g in r['tie'] if g['status']=='wait'),None)
-   if g:launch(r,g)
+ if r['final']:
+  g=r['final'];tick(r,g)
+  if g['status']=='done' and not r['champion'] and time.time()>=g.get('next_at',float('inf')):
+   next_final(r)
+ if not r['final'] and all(g['status']=='done' for g in r['games']):
+  advance_qualification(r)
 def finish(r,g,w):
+ if g['status']=='done':return
  g.update(status='done',winner=w)
- if g is r['final'] and w:
-  r['final_wins'][w]+=1
-  if r['final_wins'][w]>=r.get('target',2):r['champion']=w
+ if g is r['final']:
+  if w:
+   r['final_wins'][w]+=1
+   if r['final_wins'][w]>=r.get('target',2):r['champion']=w
+  if not r['champion']:g['next_at']=time.time()+FINAL_INTERVAL
+def next_final(r):
+ g=r['final']
+ if not g or g['status']!='done' or r['champion'] or time.time()<g.get('next_at',float('inf')):return
+ x,y=g['players'];r['final']=game(y,x);launch(r,r['final']);r['final_round']+=1
 def game(a,b):return dict(id=secrets.token_hex(8),players=[a,b],board=[0]*225,turn=0,status='wait',winner=None,last=-1)
 def scores(r):
  s={p:[0,0,0] for p in r['names']}
@@ -44,6 +56,68 @@ def scores(r):
   if g['status']=='done':
    for p in g['players']:s[p][0 if g['winner']==p else 2 if g['winner'] is None else 1]+=1
  return s
+def standings(players,games):
+ s={p:[0,0,0] for p in players}
+ for g in games:
+  if g['status']!='done':continue
+  for p in g['players']:
+   if p in s:s[p][0 if g['winner']==p else 2 if g['winner'] is None else 1]+=1
+ return s
+def cutoff(players,slots,games):
+ # Compare points, then wins; use head-to-head if only two are tied.
+ s=standings(players,games)
+ key=lambda p:(3*s[p][0]+s[p][2],s[p][0])
+ order=sorted(players,key=key,reverse=True);locked=[]
+ while order and len(locked)<slots:
+  group=[p for p in order if key(p)==key(order[0])]
+  order=order[len(group):]
+  need=slots-len(locked)
+  if len(group)<=need:locked.extend(group);continue
+  if len(group)==2:
+   a,b=group
+   head=[g for g in games if g['status']=='done' and set(g['players'])==set(group)]
+   wa=sum(g['winner']==a for g in head);wb=sum(g['winner']==b for g in head)
+   if wa!=wb:locked.append(a if wa>wb else b);continue
+  return locked,group
+ return locked,[]
+def set_qualifiers(r,locked,candidates):
+ old=r.get('qualification',{})
+ q={'locked':locked,'candidates':candidates,'slots':2-len(locked),
+    'round':old.get('round',0),'status':'ready' if len(locked)==2 else 'pending'}
+ if candidates:
+  q['round']+=1;q['start_at']=time.time()+5
+ r['qualification']=q
+def start_qualification(r):
+ q=r['qualification'];ps=random.sample(q['candidates'],len(q['candidates']));n=len(ps)
+ # Each pair plays once; cyclic orientation balances black and white.
+ games=[]
+ for i in range(n):
+  for j in range(i+1,n):
+   a,b=(ps[i],ps[j]) if j-i<=n//2 else (ps[j],ps[i])
+   g=game(a,b);g['qualification']=True;games.append(g)
+ # Randomize order without changing pairings or colour balance.
+ random.shuffle(games);r['tie']=games;q['status']='playing'
+def advance_qualification(r):
+ q=r.get('qualification')
+ if q is None:
+  locked,candidates=cutoff(r.get('participants',[]),2,r['games'])
+  set_qualifiers(r,locked,candidates);q=r['qualification']
+ if q['status']=='pending' and time.time()>=q['start_at']:
+  start_qualification(r)
+ if q['status']!='playing':return
+ games=r['tie']
+ for g in games:tick(r,g)
+ if all(g['status']=='done' for g in games):
+  # Preserve the last results for five seconds before resolving the cutoff.
+  q['resolve_at']=q.get('resolve_at',time.time()+5)
+  if time.time()>=q['resolve_at']:
+   locked,candidates=cutoff(q['candidates'],q['slots'],games)
+   set_qualifiers(r,q['locked']+locked,candidates)
+  return
+ busy={p for g in games if g['status']=='play' for p in g['players']}
+ for g in games:
+  if g['status']=='wait' and not busy.intersection(g['players']) and all(online(r,p) for p in g['players']):
+   launch(r,g);busy.update(g['players'])
 @app.route('/')
 def index():return send_from_directory(Path(__file__).resolve().parent, 'index.html')
 @app.post('/api')
@@ -124,20 +198,23 @@ def api():
    for pg in practice:
     if pg['status']=='play':finish(r,pg,None)
   if r['started']:advance(r)
-  if a=='tie' and admin and r['started'] and not r['final'] and all(g['status']=='done' for g in r['games']):
-   ps=list(dict.fromkeys(d.get('players',[])))
-   if len(ps)>=2 and all(x in r['names'] for x in ps):
-    r['tie']=[game(x,y) for i,x in enumerate(ps) for y in ps[i+1:]]
-    advance(r)
-  if a=='final' and admin and r['started'] and not r['final'] and (d.get('early') or all(g['status']=='done' for g in r['games'])):
-   x,y=d.get('players',[None,None]);
-   if x in r.get('participants',[]) and y in r.get('participants',[]) and x!=y and online(r,x) and online(r,y):
-    for g in r['games']:
-     if g['status']!='done':g['status']='cancelled'
-    r['tie']=[];x,y=random.sample([x,y],2);r['final']=game(x,y);launch(r,r['final']);r['final_wins']={x:0,y:0};r['final_round']=1
-  if a=='next_final' and (admin or (r.get('duel') and p==r['names'][0])) and r['final'] and r['final']['status']=='done' and not r['champion']:
-   x,y=r['final']['players'];r['final']=game(y,x);launch(r,r['final']);r['final_round']+=1
-  tie=next((g for g in r.get('tie',[]) if g['status']=='play'),None)
+  if a=='final' and admin and r['started'] and not r['final']:
+   complete=all(g['status']=='done' for g in r['games'])
+   q=r.get('qualification',{})
+   if d.get('early') and not complete:
+    selected=d.get('players',[])
+   elif complete and q.get('status')=='ready':
+    selected=q['locked']
+   else:return jsonify(error='순위 결정전이 끝나야 결승전을 시작할 수 있습니다.')
+   if len(selected)!=2 or len(set(selected))!=2 or not all(p in r.get('participants',[]) and online(r,p) for p in selected):
+    return jsonify(error='결승 진출자 두 명의 접속을 확인하세요.')
+   for g in r['games']:
+    if g['status']!='done':g['status']='cancelled'
+   r['tie']=[];x,y=random.sample(selected,2);r['final']=game(x,y);launch(r,r['final']);r['final_wins']={x:0,y:0};r['final_round']=1
+  if a=='next_final' and admin:
+   next_final(r)
+  active_ties=[g for g in r.get('tie',[]) if g['status']=='play']
+  tie=next((g for g in active_ties if p in g['players']),None) if p else (active_ties[0] if active_ties else None)
   g=r['final'] or tie or next((g for g in r['games'] if g['status']=='play' and p in g['players']),None)
   pg=next((x for x in reversed(practice) if p in x['players']),None)
   if pg and pg['id']==r.get('practice_hidden',{}).get(p):pg=None
@@ -162,5 +239,5 @@ def api():
     elif all(b):finish(r,g,None)
     else:g['turn']=1-g['turn'];g['deadline']=time.time()+r['turn']
   if r['started'] and not r['final']:advance(r)
-  s=scores(r); done=sum(g['status']=='done' for g in r['games']);return jsonify(duel=r.get('duel',False),target=r.get('target',2),host=bool(r.get('duel') and p==r['names'][0]),admin=admin,name=p,started=r['started'],joined=sum(online(r,x) for x in r['names']),total=len(r['names']),done=done,totalgames=len(r['games']),participants=r.get('participants',[]),activegames=sum(g['status']=='play' for g in r['games']),scores=s,online={x:online(r,x) for x in r['names']},free=bool(r.get('free')),practice=pg if (not r['started'] or r['champion']) else None,practice_enabled=enabled,available=[x for x in r['names'] if x!=p and online(r,x) and x not in busy],incoming=[x for x,v in invites.items() if v[0]==p and v[1]>=now],outgoing=invites.get(p,[None,0])[0] if invites.get(p,[None,0])[1]>=now else None,tie=tie,tie_results=r.get('tie',[]),head=[g for g in r['games'] if g['status']=='done'],game=g,final=r['final'],final_wins=r['final_wins'],champion=r['champion'],final_round=r['final_round'],now=time.time())
+  s=scores(r); done=sum(g['status']=='done' for g in r['games']);return jsonify(duel=r.get('duel',False),target=r.get('target',2),host=bool(r.get('duel') and p==r['names'][0]),admin=admin,name=p,started=r['started'],joined=sum(online(r,x) for x in r['names']),total=len(r['names']),done=done,totalgames=len(r['games']),participants=r.get('participants',[]),activegames=sum(g['status']=='play' for g in r['games']),scores=s,online={x:online(r,x) for x in r['names']},free=bool(r.get('free')),practice=pg if (not r['started'] or r['champion']) else None,practice_enabled=enabled,available=[x for x in r['names'] if x!=p and online(r,x) and x not in busy],incoming=[x for x,v in invites.items() if v[0]==p and v[1]>=now],outgoing=invites.get(p,[None,0])[0] if invites.get(p,[None,0])[1]>=now else None,tie=tie,tie_results=r.get('tie',[]),qualification=r.get('qualification'),head=[g for g in r['games'] if g['status']=='done'],game=g,final=r['final'],final_wins=r['final_wins'],champion=r['champion'],final_round=r['final_round'],now=time.time())
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.environ.get("PORT",8000)),threaded=True)
